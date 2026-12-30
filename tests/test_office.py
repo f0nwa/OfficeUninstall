@@ -390,8 +390,46 @@ forget_receipts() { :; }
         self.assertIn('1. Diagnostics', out)
         self.assertIn('6. Restore', out)
         self.assertNotIn('selective', out)
-        self.assertIn('selective', self.run_sh('run_mode; echo selective', '5\n'))
+        self.assertIn('No traces of Microsoft Office', self.run_sh('run_mode', '5\n0\n'))
         self.assertNotIn('selective', self.run_sh('run_mode; echo selective', '0\n'))
+
+    def test_menu_repeats_scan_on_enter_and_exits_on_zero(self):
+        self.license()
+        out = self.run_sh('run_mode', '1\n\n1\n0\n')
+        self.assertEqual(out.count('Choose a scenario'), 2)
+        self.assertEqual(out.count('Return to the menu?'), 2)
+        self.assertEqual(out.count('Perpetual: 1'), 2)
+        self.assertFalse(list(self.vault.iterdir()))
+
+    def test_menu_russian_return_and_exit(self):
+        out = self.run_sh('run_mode', '1\nд\n6\nн\n', setup='LANG_UI=ru')
+        self.assertEqual(out.count('Выберите сценарий'), 2)
+        self.assertEqual(out.count('Вернуться в меню?'), 2)
+        self.assertIn('Резервных копий лицензий нет', out)
+
+    def test_menu_after_cancel_restores_manual_license_confirmation(self):
+        old = self.license()
+        out = self.run_sh('run_mode', '2\nn\ny\n5\nn\n0\n')
+        self.assertIn('Apply these changes?', out)
+        self.assertIn('Move Office licenses to a private backup?', out)
+        self.assertTrue(old.exists())
+        self.assertFalse(list(self.vault.iterdir()))
+
+    def test_menu_can_retry_after_error_or_exit_with_failure_status(self):
+        self.license()
+        out = self.run_sh('run_mode', '2\ny\n\n1\n0\n', setup='pgrep() { return 0; }')
+        self.assertIn('quit Office', out)
+        self.assertEqual(out.count('Choose a scenario'), 2)
+        self.assertIn('Check result', out)
+        (self.root / 'locked').touch()
+        out = self.run_sh('run_mode', '1\n0\n', status=1)
+        self.assertIn('Return to the menu?', out)
+
+    def test_direct_scan_never_offers_menu(self):
+        out = self.run_sh('run_mode --scan', '\n1\n0\n')
+        self.assertIn('Check result', out)
+        self.assertNotIn('Return to the menu?', out)
+        self.assertNotIn('Choose a scenario', out)
 
     def test_menu_scan_does_not_start_uninstall(self):
         self.license()

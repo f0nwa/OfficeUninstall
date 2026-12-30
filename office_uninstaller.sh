@@ -14,7 +14,7 @@
 # 1.https://support.microsoft.com/en-us/kb/2398768
 # 2.https://support.microsoft.com/en-us/office/troubleshoot-office-for-mac-issues-by-completely-uninstalling-before-you-reinstall-ec3aa66e-6a76-451f-9d35-cba2e14e94c0?omkt=en-us&ui=en-us&rs=en-us&ad=us
 
-SCRIPT_VERSION="2026-12-30 LTSC menu"
+SCRIPT_VERSION="2026-12-30 LTSC menu.1"
 SCRIPT_URL="https://raw.githubusercontent.com/f0nwa/OfficeUninstall/master/office_uninstaller.sh"
 REMOVED=0
 CLEAN_PROFILE=0
@@ -108,8 +108,12 @@ spin_stop()
         printf '\r%s[2K' "$ESC"
     fi
 }
-trap 'spin_stop' EXIT
-trap 'spin_stop; printf "\n"; exit 130' INT TERM
+install_traps()
+{
+    trap 'spin_stop' EXIT
+    trap 'spin_stop; printf "\n"; exit 130' INT TERM
+}
+install_traps
 
 # ---------------------------------------------------------------- root / user
 if [ "$(id -u)" -ne 0 ]; then
@@ -1571,7 +1575,7 @@ choose_license_backup()
     return 1
 }
 
-scenario_menu()
+show_menu()
 {
     title "$(tx "Choose a scenario" "Выберите сценарий")"
     info "$(tx "1. Diagnostics only" "1. Диагностика без изменений")"
@@ -1581,33 +1585,62 @@ scenario_menu()
     info "$(tx "5. Selective removal (including optional OneDrive and Defender)" "5. Выборочное удаление (в том числе OneDrive и Defender)")"
     info "$(tx "6. Restore licenses" "6. Восстановление лицензий")"
     info "$(tx "0. Exit" "0. Выход")"
+}
+
+return_to_menu()
+{
     while :; do
-        printf '  %s ' "$(tx "Choice [0]" "Ваш выбор [0]")"
-        IFS= read -r choice < /dev/tty || exit 1
-        case "$choice" in
-            ''|0) exit 0 ;;
-            1) run_mode --scan ;;
-            2) run_mode --reset ;;
-            3) run_mode --keep-mail ;;
-            4) run_mode --clean ;;
-            5) return 0 ;;
-            6) choose_license_backup; exit $? ;;
-            *) warn "$(tx "Enter a number from 0 to 6." "Введите число от 0 до 6.")" ;;
+        printf '\n  %s ' "$(tx "Return to the menu? [Enter = menu, 0 = exit]" "Вернуться в меню? [Enter — меню, 0 — выход]")"
+        IFS= read -r answer < /dev/tty || return 1
+        case "$answer" in
+            ''|1|y|Y|yes|YES|д|Д|да|Да|ДА) return 0 ;;
+            0|n|N|no|NO|н|Н|нет|Нет|НЕТ) return 1 ;;
         esac
     done
 }
 
-# Only selective removal returns to the individual uninstall questions.
+# Isolate all choices, counters and exit paths for one run. POSIX subshells
+# reset signal handlers, so install spinner cleanup here as well.
+run_menu_choice()
+(
+    install_traps
+    case "$1" in
+        1) run_mode --scan ;;
+        2) run_mode --reset ;;
+        3) run_mode --keep-mail ;;
+        4) run_mode --clean ;;
+        5) run_mode --uninstall ;;
+        6) choose_license_backup ;;
+    esac
+)
+
+scenario_menu()
+{
+    show_menu
+    while :; do
+        printf '  %s ' "$(tx "Choice [0]" "Ваш выбор [0]")"
+        IFS= read -r choice < /dev/tty || return 1
+        case "$choice" in
+            ''|0) return 0 ;;
+            [1-6]) run_menu_choice "$choice"; result=$? ;;
+            *) warn "$(tx "Enter a number from 0 to 6." "Введите число от 0 до 6.")"; continue ;;
+        esac
+        [ "$result" -lt 128 ] || return "$result"
+        return_to_menu || return "$result"
+        show_menu
+    done
+}
+
 run_mode()
 {
-    if [ "$#" -eq 0 ]; then scenario_menu; return; fi
+    if [ "$#" -eq 0 ]; then scenario_menu; exit $?; fi
     case "$1" in
         --reset|--keep-mail|--clean)
             if [ "$#" -eq 1 ]; then
                 automatic_cleanup "$1"
                 exit $?
             fi ;;
-        --uninstall) [ "$#" -eq 1 ] && return 0 ;;
+        --uninstall) [ "$#" -eq 1 ] && selective_uninstall ;;
         --scan)
             if [ "$#" -eq 1 ]; then
                 scan_office
@@ -1639,15 +1672,8 @@ run_mode()
     exit 2
 }
 
-# ---------------------------------------------------------------- main
-[ -t 1 ] && clear
-title "$(tx "Microsoft Office for Mac uninstaller" "Удаление Microsoft Office для Mac")"
-info "$(tx "Versions: 2021 / 2024 / 365 (2011 / 2016 / 2019 not tested)" "Версии: 2021 / 2024 / 365 (2011 / 2016 / 2019 не проверялись)")"
-info "$(tx "User" "Пользователь"): $TARGET_USER"
-info "$(tx "Home" "Домашняя папка"): $USER_HOME"
-info "$(tx "Language" "Язык"): $LANG_UI   $(tx "Script version" "Версия скрипта"): $SCRIPT_VERSION"
-
-run_mode "$@"
+selective_uninstall()
+{
 office_closed || exit 1
 
 # Full Disk Access first: without it macOS hides the contents of app containers and the
@@ -1751,3 +1777,14 @@ if [ "$FDA_GRANTED_NOW" -eq 1 ]; then
 fi
 printf '\n'
 exit "$AUTH_FAILED"
+}
+
+# ---------------------------------------------------------------- main
+[ -t 1 ] && clear
+title "$(tx "Microsoft Office for Mac uninstaller" "Удаление Microsoft Office для Mac")"
+info "$(tx "Versions: 2021 / 2024 / 365 (2011 / 2016 / 2019 not tested)" "Версии: 2021 / 2024 / 365 (2011 / 2016 / 2019 не проверялись)")"
+info "$(tx "User" "Пользователь"): $TARGET_USER"
+info "$(tx "Home" "Домашняя папка"): $USER_HOME"
+info "$(tx "Language" "Язык"): $LANG_UI   $(tx "Script version" "Версия скрипта"): $SCRIPT_VERSION"
+
+run_mode "$@"

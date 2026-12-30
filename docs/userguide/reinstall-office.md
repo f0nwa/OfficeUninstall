@@ -8,7 +8,7 @@
 
 Если Office уже установлен, начните с диагностики. Аватар в Word показывает, кто вошёл в приложение. Тип лицензии проверяйте в меню **Word → О программе Word**.
 
-Команды ниже выполняйте из папки со скачанным `office_uninstaller.sh`. Без параметров открывается меню. Нажмите Enter или 0 для выхода.
+Команды ниже выполняйте из папки со скачанным `office_uninstaller.sh`. Без параметров открывается меню. После выполнения сценария нажмите **Enter**, чтобы вернуться в меню, или **0**, чтобы выйти. В главном меню обе клавиши завершают работу. При запуске с параметром скрипт выполняет один сценарий и завершается.
 
 **Для автоматического сброса выберите пункт 2** или выполните `sh office_uninstaller.sh --reset`. Подготовьте корпоративный VL Serializer и закройте Office. После одного подтверждения скрипт перенесёт лицензии всех пользователей Mac в резервную папку, удалит однозначно определённые записи Office Identities и OneAuthAccount всех учётных записей текущего профиля и перенесёт связанные файлы OneAuth. Возможен выход из других приложений. Приложения Office, почта и службы останутся на месте. Дождитесь повторной проверки и при успехе переходите к шагу 4 ниже. Для возврата лицензий выберите пункт 6 и номер копии.
 
@@ -150,7 +150,7 @@ A step-by-step guide for users: remove Office, install it again and get your mai
 
 If Office is installed, start with a scan. The avatar in Word shows the signed-in profile. Check the license type under **Word → About Microsoft Word**.
 
-Run these commands from the folder containing the downloaded `office_uninstaller.sh`. Running it without arguments opens the menu. Press Enter or 0 to exit.
+Run these commands from the folder containing the downloaded `office_uninstaller.sh`. Running it without arguments opens the menu. Press Enter or 0 to exit. After a scenario, press **Enter** to return to the menu or **0** to exit. Command-line options run once and exit.
 
 **For automatic reset choose option 2** or run `sh office_uninstaller.sh --reset`. Have your organization’s VL Serializer ready and quit Office. After one confirmation the script moves system licenses for all Mac users to a backup, deletes uniquely identified Office Identities and OneAuthAccount records for all accounts in the current profile and moves their matching OneAuth files. Other apps may sign you out. Office applications, mail and services stay in place. Wait for verification and, if successful, continue at step 4 below. To restore licenses, choose option 6 and select a backup.
 

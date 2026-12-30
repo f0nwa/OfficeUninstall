@@ -35,7 +35,7 @@ sh -c "$(curl -fsSL https://raw.githubusercontent.com/f0nwa/OfficeUninstall/mast
 
 В начале скрипт предупредит, что сейчас потребуется локальный пароль от вашей учётной записи macOS (при вводе символы не отображаются), и сам запросит права администратора. Запуск с `sudo sh -c "…"` тоже работает, а `sudo su` **не нужен**: скрипт сам определяет настоящего пользователя.
 
-Скрипт покажет меню. Введите номер пункта. Нажмите Enter или 0, чтобы выйти. Для запуска из папки проекта используйте `sh office_uninstaller.sh`. Можно сразу добавить параметр из таблицы.
+Скрипт покажет меню. Введите номер пункта. После выполнения сценария нажмите **Enter**, чтобы вернуться в меню, или **0**, чтобы выйти. В главном меню обе клавиши завершают работу. При запуске с параметром скрипт выполняет один сценарий и завершается. Для запуска из папки проекта используйте `sh office_uninstaller.sh`. Можно сразу добавить параметр из таблицы.
 
 | Пункт | Сценарий | Параметр |
 |---|---|---|
@@ -206,7 +206,7 @@ sh -c "$(curl -fsSL https://raw.githubusercontent.com/f0nwa/OfficeUninstall/mast
 
 At the start the script warns that you will need the local password of your macOS account (characters are not shown while typing) and requests administrator rights itself. Running it as `sudo sh -c "…"` works too, and `sudo su` is **not** needed: the script detects the real user itself.
 
-Enter a menu number or press Enter or 0 to exit. For a local copy, run `sh office_uninstaller.sh` in the project folder. To go straight to a scenario, append the corresponding option.
+Enter a menu number or press Enter or 0 to exit. After a scenario, press **Enter** to return to the menu or **0** to exit. Command-line options run once and exit. For a local copy, run `sh office_uninstaller.sh` in the project folder. To go straight to a scenario, append the corresponding option.
 
 | Menu | Scenario | Option |
 |---|---|---|
