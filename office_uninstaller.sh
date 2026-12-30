@@ -6,13 +6,15 @@
 #
 # Usage:  sh -c "$(curl -fsSL https://raw.githubusercontent.com/f0nwa/OfficeUninstall/master/office_uninstaller.sh)"
 #         (asks for the macOS password itself; "sudo sh -c ..." works too)
-# No options: the script asks everything interactively.
+# Without options: scenario menu. See also --scan, --reset, --keep-mail,
+# --clean, --uninstall (selective), --reset-licenses,
+# --restore-licenses DIR and --reset-auth.
 #
 # Reference:
 # 1.https://support.microsoft.com/en-us/kb/2398768
 # 2.https://support.microsoft.com/en-us/office/troubleshoot-office-for-mac-issues-by-completely-uninstalling-before-you-reinstall-ec3aa66e-6a76-451f-9d35-cba2e14e94c0?omkt=en-us&ui=en-us&rs=en-us&ad=us
 
-SCRIPT_VERSION="2026-10-13 backup-retry"
+SCRIPT_VERSION="2026-12-30 LTSC menu"
 SCRIPT_URL="https://raw.githubusercontent.com/f0nwa/OfficeUninstall/master/office_uninstaller.sh"
 REMOVED=0
 CLEAN_PROFILE=0
@@ -58,8 +60,13 @@ FOUND_SYSTEM=0
 FOUND_PROFILE=0
 FOUND_PERSONAL=0
 FOUND_DEFENDER=0
+FOUND_ONEDRIVE=0
+DO_ONEDRIVE=0
+AUTOMATIC=0
+KEEP_MAIL=0
 KC_COUNT=0
 KC_RC=0
+AUTH_FAILED=0
 DO_SYSTEM=0
 DO_DEFENDER=0
 FAILED=""
@@ -112,14 +119,14 @@ if [ "$(id -u)" -ne 0 ]; then
     printf '\n'
     SUDO_PROMPT="$(tx "Mac account password: " "Пароль учётной записи Mac: ")"
     if [ -f "$0" ] && [ "$0" != "sh" ]; then
-        exec sudo -p "$SUDO_PROMPT" sh "$0"
+        exec sudo -p "$SUDO_PROMPT" sh "$0" "$@"
     fi
     SELF="$(curl -fsSL "$SCRIPT_URL?$(date +%s)")"
     if [ -z "$SELF" ]; then
         printf '%s%s%s\n' "$RED" "$(tx "Cannot download the script." "Не удалось загрузить скрипт.")" "$RESET"
         exit 1
     fi
-    exec sudo -p "$SUDO_PROMPT" sh -c "$SELF"
+    exec sudo -p "$SUDO_PROMPT" sh -c "$SELF" sh "$@"
 fi
 
 # The real user, whether started via "sudo sh", "sudo su" or "sudo sh -c ..."
@@ -139,7 +146,7 @@ fi
 detect_lang "$USER_HOME"
 
 # Questions are read from the terminal, so it also works with "curl | sh".
-if ! [ -r /dev/tty ]; then
+if [ "${1:-}" != --scan ] && ! [ -r /dev/tty ]; then
     printf '%s\n' "$(tx "No terminal available for questions." "Нет терминала для вопросов.")"
     exit 1
 fi
@@ -193,8 +200,20 @@ is_defender_path()
     return 1
 }
 
+is_onedrive_path()
+{
+    case "${1##*/}" in
+        *OneDrive*|*onedrive*) return 0 ;;
+    esac
+    return 1
+}
+
 delete()
 {
+    # Broad com.microsoft.office* preference globs must respect license refusal.
+    case "$1" in
+        "$LICENSE_PREFS/com.microsoft.office.licensing.plist"|"$LICENSE_PREFS/com.microsoft.office.licensingV2.plist") return 0 ;;
+    esac
     case "$1" in
         "$USER_HOME/Library/Containers/"*|"$USER_HOME/Library/Group Containers/"*)
             is_hollow "$1" && return ;;
@@ -204,7 +223,9 @@ delete()
     fi
     if [ "$MODE" = "scan" ]; then
         if [ -e "$1" ] || [ -L "$1" ]; then
-            if is_defender_path "$1"; then
+            if is_onedrive_path "$1"; then
+                FOUND_ONEDRIVE=$((FOUND_ONEDRIVE + 1))
+            elif is_defender_path "$1"; then
                 FOUND_DEFENDER=$((FOUND_DEFENDER + 1))
             else
                 case "$1" in
@@ -215,7 +236,9 @@ delete()
         fi
         return
     fi
-    if is_defender_path "$1"; then
+    if is_onedrive_path "$1"; then
+        [ "$DO_ONEDRIVE" -eq 1 ] || return
+    elif is_defender_path "$1"; then
         [ "$DO_DEFENDER" -eq 1 ] || return
     else
         case "$1" in
@@ -224,6 +247,10 @@ delete()
         esac
     fi
     if [ -e "$1" ] || [ -L "$1" ]; then
+        if [ "$AUTOMATIC" -eq 1 ] && ! physical_path "${1%/*}"; then
+            warn "$(tx "Skipped unsafe path" "Пропущен небезопасный путь") $1"
+            return 1
+        fi
         if [ -n "$STEP_TITLE" ]; then
             title "$STEP_TITLE"
             STEP_TITLE=""
@@ -323,13 +350,19 @@ remove_dock_icons()
     icons="$(printf '%s' "$icons" | grep .)"
     [ -n "$icons" ] || return 0
     if [ "$MODE" = "scan" ]; then
-        FOUND_SYSTEM=$((FOUND_SYSTEM + $(printf '%s\n' "$icons" | grep -c .)))
+        FOUND_SYSTEM=$((FOUND_SYSTEM + $(printf '%s\n' "$icons" | grep -vc '|OneDrive$')))
+        FOUND_ONEDRIVE=$((FOUND_ONEDRIVE + $(printf '%s\n' "$icons" | grep -c '|OneDrive$')))
         return 0
     fi
-    [ "$DO_SYSTEM" -eq 1 ] || return 0
+    [ "$DO_SYSTEM" -eq 1 ] || [ "$DO_ONEDRIVE" -eq 1 ] || return 0
     title "Dock"
     while IFS='|' read -r arr idx name; do
         [ -n "$idx" ] || continue
+        if [ "$name" = OneDrive ]; then
+            [ "$DO_ONEDRIVE" -eq 1 ] || continue
+        else
+            [ "$DO_SYSTEM" -eq 1 ] || continue
+        fi
         case "$arr" in
             recent-apps) where="$(tx "recent" "недавние")" ;;
             *) where="$(tx "pinned" "закреплена")" ;;
@@ -356,7 +389,14 @@ EOF
 # alone does not catch them, "pkgutil --forget" removes them from the receipt database.
 office_pkgs()
 {
-    pkgutil --pkgs 2>/dev/null | grep -E '^com\.microsoft\.(package|pkg)\.' | grep -v -i 'teams'
+    pkgutil --pkgs 2>/dev/null |
+        grep -Ei '^com\.microsoft\.(package|pkg)\.(office|word|excel|powerpoint|outlook|onenote|licensing|microsoft_(word|excel|powerpoint|outlook|onenote|office)|mau|autoupdate|microsoft_autoupdate)' |
+        grep -Eiv 'teams|onedrive|defender'
+}
+
+onedrive_pkgs()
+{
+    pkgutil --pkgs 2>/dev/null | grep -Ei '^com\.microsoft\.(package|pkg)\..*onedrive'
 }
 
 # Installer receipts of Microsoft Defender (one package: com.microsoft.wdav*).
@@ -373,14 +413,18 @@ forget_receipts()   # forget_receipts [office_pkgs|defender_pkgs]
     while IFS= read -r pkg; do
         [ -n "$pkg" ] || continue
         if [ "$MODE" = "scan" ]; then
-            if [ "$list_fn" = "defender_pkgs" ]; then
+            if [ "$list_fn" = "onedrive_pkgs" ]; then
+                FOUND_ONEDRIVE=$((FOUND_ONEDRIVE + 1))
+            elif [ "$list_fn" = "defender_pkgs" ]; then
                 FOUND_DEFENDER=$((FOUND_DEFENDER + 1))
             else
                 FOUND_SYSTEM=$((FOUND_SYSTEM + 1))
             fi
             continue
         fi
-        if [ "$list_fn" = "defender_pkgs" ]; then
+        if [ "$list_fn" = "onedrive_pkgs" ]; then
+            [ "$DO_ONEDRIVE" -eq 1 ] || continue
+        elif [ "$list_fn" = "defender_pkgs" ]; then
             [ "$DO_DEFENDER" -eq 1 ] || continue
         else
             [ "$DO_SYSTEM" -eq 1 ] || continue
@@ -405,8 +449,15 @@ EOF
 stop_services()
 {
     stopped=0
-    for label in com.microsoft.office.licensing.helper com.microsoft.office.licensingV2.helper \
-                 com.microsoft.autoupdate.helper com.microsoft.onedriveupdaterdaemon; do
+    if [ "$DO_ONEDRIVE" -eq 1 ]; then
+        if launchctl print system/com.microsoft.onedriveupdaterdaemon >/dev/null 2>&1; then
+            launchctl bootout system/com.microsoft.onedriveupdaterdaemon >/dev/null 2>&1
+        fi
+        pkill -x OneDrive >/dev/null 2>&1 && stopped=$((stopped + 1))
+    fi
+    [ "$DO_SYSTEM" -eq 1 ] || return 0
+    for label in com.microsoft.office.licensing.helper com.microsoft.office.licensingV2.helper com.microsoft.office.licensingV3.helper \
+                 com.microsoft.autoupdate.helper; do
         if launchctl print "system/$label" >/dev/null 2>&1; then
             launchctl bootout "system/$label" >/dev/null 2>&1
             stopped=$((stopped + 1))
@@ -417,7 +468,7 @@ stop_services()
         launchctl bootout "gui/$uid/com.microsoft.update.agent" >/dev/null 2>&1
         stopped=$((stopped + 1))
     fi
-    for proc in "Microsoft AutoUpdate" "Microsoft Update Assistant" "Microsoft Error Reporting" "OneDrive"; do
+    for proc in "Microsoft AutoUpdate" "Microsoft Update Assistant" "Microsoft Error Reporting"; do
         pkill -x "$proc" >/dev/null 2>&1 && stopped=$((stopped + 1))
     done
     if [ "$stopped" -gt 0 ]; then
@@ -464,7 +515,10 @@ do_backup()
 {
     title "$(tx "Backup" "Резервная копия")"
     BACKUP="$USER_HOME/Desktop/OfficeUninstall-backup-$(date +%Y%m%d-%H%M%S)"
-    mkdir -p "$BACKUP"
+    if ! physical_path "$USER_HOME/Desktop" || ! mkdir -m 700 "$BACKUP"; then
+        fail "$(tx "Cannot create a new Outlook backup folder." "Не удалось создать новую папку резервной копии Outlook.")"
+        return 1
+    fi
     COPIED=0
     COPY_FAILED=0
     # Outlook's background helpers keep its database open and may still be writing to it.
@@ -474,6 +528,11 @@ do_backup()
     sleep 1
     while IFS= read -r p; do
         if [ -e "$p" ]; then
+            if ! physical_path "$p"; then
+                COPY_FAILED=$((COPY_FAILED + 1))
+                fail "$(tx "Unsafe Outlook path" "Небезопасный путь Outlook") $p"
+                continue
+            fi
             spin_start "$(tx "Copying" "Копирование") $p"
             dest="$BACKUP/$(basename "$p")"
             attempt=0
@@ -488,6 +547,7 @@ do_backup()
                     copy_err="$(ditto --noextattr --noacl --norsrc --noqtn "$p" "$dest" 2>&1)"
                     rc=$?
                 fi
+                if [ "$rc" -ne 0 ] && [ -z "$copy_err" ]; then copy_err="ditto failed ($rc)"; fi
                 # The system metadata file of a container is protected and never needed in a backup.
                 real_err="$(printf '%s\n' "$copy_err" | grep -v 'containermanagerd.metadata.plist' | grep .)"
                 if [ -n "$real_err" ]; then
@@ -523,7 +583,7 @@ do_backup()
     done <<EOF
 $PERSONAL
 EOF
-    chown -R "$TARGET_USER" "$BACKUP"
+    chown -R "$TARGET_USER" "$BACKUP" || return 1
     if [ "$COPIED" -gt 0 ]; then
         info "$(tx "Backup stored in" "Копия сохранена в") ${MAGENTA}${BACKUP}${RESET}"
         [ -f "$BACKUP/backup-errors.log" ] && info "$(tx "Files missing from the backup:" "Файлы, которых нет в копии:") ${MAGENTA}${BACKUP}/backup-errors.log${RESET}"
@@ -609,6 +669,186 @@ if [ "$MODE" != "scan" ] && [ "$DO_DEFENDER" -eq 1 ]; then
 fi
 }
 
+# ---------------------------------------------------------------- system licenses
+# /var is itself a symlink on macOS. Use its physical location throughout.
+V3_DAEMON=/Library/LaunchDaemons/com.microsoft.office.licensingV3.helper.plist
+V3_HELPER=/Library/PrivilegedHelperTools/com.microsoft.office.licensingV3.helper
+LICENSE_STORE=/Library/Microsoft/Office/Licenses
+LICENSE_PREFS=/Library/Preferences
+LICENSE_VAULT=/private/var/root
+PERPETUAL_COUNT=0
+LICENSE_MOVED=0
+LICENSE_SKIPPED=0
+
+physical_path()
+(
+    case "$1" in /*) ;; *) return 1 ;; esac
+    path=$1
+    while [ "$path" != / ]; do
+        [ ! -L "$path" ] || return 1
+        path=${path%/*}
+        [ -n "$path" ] || break
+    done
+)
+
+# A version is one path component. Never use arbitrary backup names as paths.
+license_path()
+{
+    case "$1" in
+        com.microsoft.office.licensing.plist|com.microsoft.office.licensingV2.plist)
+            printf '%s/%s\n' "$LICENSE_PREFS" "$1" ;;
+        version-*)
+            case "${1#version-}" in ''|.*|*[!a-zA-Z0-9._-]*) return 1 ;; esac
+            printf '%s/%s/Perpetual\n' "$LICENSE_STORE" "${1#version-}" ;;
+        *) return 1 ;;
+    esac
+}
+
+license_files()
+(
+    physical_path "$1" || return 1
+    case "$2" in
+        version-*)
+            [ -d "$1" ] || return 1
+            # Reject links, special files and failed traversals. Count even hidden files.
+            bad=$(find "$1" ! -type d ! -type f -print 2>/dev/null) || return 1
+            [ -z "$bad" ] || return 1
+            marks=$(find "$1" -type f -exec sh -c 'for f do printf x; done' sh {} + 2>/dev/null) || return 1
+            printf '%s\n' "${#marks}" ;;
+        *) [ -f "$1" ] || return 1; printf '1\n' ;;
+    esac
+)
+
+license_scan()
+{
+    PERPETUAL_COUNT=0
+    LICENSE_SKIPPED=0
+    LICENSE_ITEMS=""
+    PLIST_COUNT=0
+    for key in com.microsoft.office.licensing.plist com.microsoft.office.licensingV2.plist; do
+        source_path=$(license_path "$key")
+        [ -e "$source_path" ] || [ -L "$source_path" ] || continue
+        if license_files "$source_path" "$key" >/dev/null && signature=$(stat -f '%d:%i:%m' "$source_path"); then
+            PLIST_COUNT=$((PLIST_COUNT + 1))
+            LICENSE_ITEMS="$LICENSE_ITEMS $key:$signature"
+        else
+            LICENSE_SKIPPED=1
+        fi
+    done
+    if ! physical_path "$LICENSE_STORE"; then
+        LICENSE_SKIPPED=1
+        return 0
+    fi
+    for version_dir in "$LICENSE_STORE"/*; do
+        if [ -L "$version_dir" ]; then LICENSE_SKIPPED=1; continue; fi
+        source_path="$version_dir/Perpetual"
+        [ -e "$source_path" ] || [ -L "$source_path" ] || continue
+        key="version-${version_dir##*/}"
+        if ! license_path "$key" >/dev/null || ! count=$(license_files "$source_path" "$key") ||
+           ! signature=$(stat -f '%d:%i:%m' "$source_path"); then
+            LICENSE_SKIPPED=1
+            continue
+        fi
+        [ "$count" -gt 0 ] || continue
+        PERPETUAL_COUNT=$((PERPETUAL_COUNT + count))
+        LICENSE_ITEMS="$LICENSE_ITEMS $key:$signature"
+    done
+}
+
+office_closed()
+{
+    for proc in "Microsoft Word" "Microsoft Excel" "Microsoft PowerPoint" "Microsoft Outlook" "Microsoft OneNote"; do
+        pgrep -x "$proc" >/dev/null 2>&1
+        if [ "$?" -ne 1 ]; then
+            warn "$(tx "Save your work and quit Office before continuing." "Сохраните документы и закройте Office перед продолжением.") $proc"
+            return 1
+        fi
+    done
+    return 0
+}
+
+# Same-volume rename preserves the original inode, permissions, owner and ACL.
+# mv -n can report success after skipping a conflict, so check both endpoints.
+move_license()
+(
+    from=$1
+    to=$2
+    key=$3
+    before=$(license_files "$from" "$key") && [ "$before" -gt 0 ] || return 1
+    physical_path "$to" && [ -d "${to%/*}" ] && [ ! -e "$to" ] || return 1
+    if [ -n "${4:-}" ]; then
+        [ "$4" = "$(stat -f '%d:%i:%m' "$from")" ] || return 1
+    fi
+    identity=$(stat -f '%d:%i:%u:%g:%p' "$from") || return 1
+    [ "${identity%%:*}" = "$(stat -f '%d' "${to%/*}")" ] || return 1
+    mv -n "$from" "$to" || return 1
+    [ ! -e "$from" ] && [ ! -L "$from" ] &&
+        [ "$identity" = "$(stat -f '%d:%i:%u:%g:%p' "$to")" ] &&
+        [ "$before" = "$(license_files "$to" "$key")" ]
+)
+
+isolate_licenses()
+{
+    [ -n "$LICENSE_ITEMS" ] || return 0
+    [ "$AUTOMATIC" -eq 1 ] || ask "$(tx "Move Office licenses to a private backup?" "Перенести лицензии Office в защищённую резервную папку?")" n \
+        "$(tx "Office may require reactivation for all users of this Mac." "Всем пользователям этого Mac может потребоваться повторная активация Office.")" || return 0
+    [ "$AUTOMATIC" -eq 1 ] || office_closed || return 1
+    if ! physical_path "$LICENSE_VAULT" ||
+       ! backup=$(mktemp -d "$LICENSE_VAULT/OfficeUninstall-Licenses.XXXXXXXX") ||
+       ! chmod 700 "$backup"; then
+        fail "$(tx "Cannot create the license backup. No licenses were moved." "Не удалось создать резервную папку. Лицензии не перенесены.")"
+        return 1
+    fi
+    info "$(tx "License backup" "Резервная папка лицензий"): $backup"
+    for entry in $LICENSE_ITEMS; do
+        key=${entry%%:*}
+        if source_path=$(license_path "$key") &&
+           move_license "$source_path" "$backup/$key" "$key" "${entry#*:}"; then
+            LICENSE_MOVED=$((LICENSE_MOVED + 1))
+            ok "$source_path"
+        else
+            fail "$(tx "License move failed. Returning files from this backup." "Ошибка переноса лицензий. Возвращаем файлы из этой резервной папки.")"
+            return_licenses
+            return 1
+        fi
+    done
+}
+
+# Used both for automatic recovery and an explicitly requested restore.
+return_licenses()
+{
+    errors=0
+    for saved in "$backup"/*; do
+        [ -e "$saved" ] || [ -L "$saved" ] || continue
+        key=${saved##*/}
+        if dest=$(license_path "$key") && move_license "$saved" "$dest" "$key"; then
+            ok "$dest"
+        else
+            warn "$(tx "Conflict or unsafe path. Check the backup and original location." "Конфликт или небезопасный путь. Проверьте резервную и исходную папки.")"
+            errors=1
+        fi
+    done
+    return "$errors"
+}
+
+valid_backup()
+(
+    backup=$1
+    case "${backup##*/}" in OfficeUninstall-Licenses.????????) ;; *) return 1 ;; esac
+    [ "${backup%/*}" = "$LICENSE_VAULT" ] && physical_path "$backup" &&
+        [ -d "$backup" ] && [ "$(stat -f '%u:%OLp' "$backup")" = "$(id -u):700" ] || return 1
+)
+
+restore_licenses()
+{
+    backup=${1%/}
+    valid_backup "$backup" || return 1
+    ask "$(tx "Restore Office licenses for all users?" "Восстановить лицензии Office для всех пользователей?")" n \
+        "$(tx "Existing licenses will be kept." "Существующие лицензии останутся на месте.") $backup" || return 0
+    office_closed || return 1
+    return_licenses
+}
+
 # ---------------------------------------------------------------- removal
 # Also used in scan mode (MODE=scan) to find out what exists before asking questions.
 remove_all()
@@ -631,8 +871,9 @@ delete /Library/PrivilegedHelperTools/com.microsoft.office.licensing.helper
 delete /Library/PrivilegedHelperTools/com.microsoft.office.licensingV2.helper
 delete /Library/PrivilegedHelperTools/com.microsoft.autoupdate.helper
 delete /Library/LaunchAgents/com.microsoft.update.agent.plist
-delete /Library/Preferences/com.microsoft.office.licensing.plist
-delete /Library/Preferences/com.microsoft.office.licensingV2.plist
+delete "$V3_DAEMON"
+delete "$V3_HELPER"
+if [ "$MODE" = scan ]; then license_scan; fi
 
 step "$(tx "Containers" "Контейнеры")"
 for c in errorreporting Excel netlib.shipassertprocess Office.setupassistant \
@@ -768,6 +1009,7 @@ delete /Library/Fonts/Microsoft
 deletefiles "/Library/Internet Plug-Ins/SharePoint"
 
 step "OneDrive"
+forget_receipts onedrive_pkgs
 delete /Applications/OneDrive.app
 delete /Library/LaunchDaemons/com.microsoft.onedriveupdaterdaemon.plist
 delete "$USER_HOME/Library/Containers/com.microsoft.onedrive.findersync"
@@ -790,6 +1032,11 @@ remove_defender
 if [ "$MODE" = "scan" ] || [ "$CLEAN_PROFILE" -eq 1 ]; then
     step "$(tx "Outlook data" "Данные Outlook")"
     while IFS= read -r p; do
+        if [ "$MODE" = run ] && [ "$KEEP_MAIL" -eq 1 ] && [ -e "$p" ] &&
+           ! mail_copy_matches "$p"; then
+            warn "$(tx "Outlook data changed or has no verified backup. Keeping it." "Данные Outlook изменились или нет проверенной копии. Оставляем их на месте.")"
+            continue
+        fi
         delete "$p"
     done <<EOF
 $PERSONAL
@@ -799,69 +1046,217 @@ step_end
 }
 
 # ---------------------------------------------------------------- keychain
-# Runs as the real user (the keychain belongs to the user, not to root).
-# Only metadata is listed, passwords are never read.
+# Stream metadata only. A failed or interrupted dump must never authorize a
+# deletion, even when security already wrote part of a keychain to stdout.
+keychain_rows()
+{
+    { as_user security dump-keychain 2>&1 && printf '\nEND-OF-DUMP\n'; } | LC_ALL=C awk -v automatic="$AUTOMATIC" '
+        function value(s) {
+            sub(/^[^=]*=/, "", s)
+            if (s == "<NULL>") return ""
+            if (s !~ /^"[^"]*"$/ || s ~ /[|[:cntrl:]\\\\]/) { invalid=1; return "" }
+            return substr(s, 2, length(s)-2)
+        }
+        function flush(    scope, pair, identity, low, category, target) {
+            if (!kind) return
+            scope=chain SUBSEP kind SUBSEP acct
+            pair=scope SUBSEP service
+            accounts[scope]++
+            pairs[pair]++
+            identity=(kind=="genp" && acct ~ /^Microsoft Office Identities (Cache|Settings) [23]$/)
+            low=tolower(service " " label)
+            # Never use the broad interactive keyword search for unattended entries.
+            target=((identity && service=="") || (kind=="genp" &&
+                    (service=="OneAuthAccount" || service ~ /^Microsoft Office Identities (Cache|Settings) [23]$/)))
+            if ((target || (!automatic && low ~ /microsoft|adal|msal|oneauth|office|onedrive/)) &&
+                low !~ /edge|teams|remote desktop/) {
+                n++
+                # Only known categories and a masked account hint go to the terminal.
+                category="Microsoft"
+                if (low ~ /office/) category="Office"
+                if (low ~ /onedrive/) category="OneDrive"
+                if (low ~ /adal/) category="ADAL"
+                if (low ~ /msal/) category="MSAL"
+                if (low ~ /oneauth/) category="OneAuth"
+                if (service=="OneAuthAccount") category=service
+                if (!(chain in chains)) chains[chain]=++chainCount
+                rows[n]=kind "|" chain "|" service "|" acct "|" label "|" category "|" chains[chain]
+                scopes[n]=scope
+                keys[n]=pair
+                accountOnly[n]=(identity && service=="" && seenService)
+                eligible[n]=(!invalid && seenService==1 && seenAccount==1 && seenLabel<=1 && chain ~ /^\// && acct!="" &&
+                             (service!="" || accountOnly[n]) &&
+                             !(tolower(label) ~ /oneauthaccount/ && service==""))
+            }
+            kind=service=acct=label=""
+            seenService=seenAccount=seenLabel=invalid=0
+        }
+        /^security:/ { failed=1 }
+        /^keychain:/ {
+            flush()
+            chain=$0
+            sub(/^keychain:[[:space:]]*/, "", chain)
+            chain=value("=" chain)
+            next
+        }
+        /^class:/ {
+            flush()
+            if ($2=="\"genp\"") kind="genp"
+            if ($2=="\"inet\"") kind="inet"
+            next
+        }
+        !kind { next }
+        /^[[:space:]]*"svce"[[:space:]]*</ && kind=="genp" { service=value($0); seenService++ }
+        /^[[:space:]]*"srvr"[[:space:]]*</ && kind=="inet" { service=value($0); seenService++ }
+        /^[[:space:]]*"acct"[[:space:]]*</ { acct=value($0); seenAccount++ }
+        /^[[:space:]]*("labl"|0x00000007)[[:space:]]*</ { label=value($0); seenLabel++ }
+        END {
+            if (failed || $0!="END-OF-DUMP") exit 1
+            flush()
+            for (i=1; i<=n; i++) {
+                matches=accountOnly[i] ? accounts[scopes[i]] : pairs[keys[i]]
+                print (eligible[i] && matches==1 ? "yes" : "skip") "|" rows[i]
+            }
+        }
+    '
+}
+
 keychain_scan()
 {
-    LIST="$(mktemp)"
-    RAW="$(mktemp)"
-    as_user security dump-keychain >"$RAW" 2>/dev/null
+    KC_COUNT=0
+    KC_ROWS=$(keychain_rows)
     KC_RC=$?
-    awk '
-        function val(line, key,   m) {
-            if (match(line, "\"" key "\"<[a-z]+>=\"")) {
-                m = substr(line, RSTART + RLENGTH)
-                sub(/"[^"]*$/, "", m)
-                return m
-            }
-            return ""
-        }
-        function flush() {
-            if (class == "") return
-            name = svce svr labl
-            low = tolower(name)
-            if (low ~ /microsoft|adal|msal|oneauth|office|onedrive/ && low !~ /edge|teams|remote desktop/)
-                printf "%s|%s|%s|%s|%s\n", class, svce, acct, svr, labl
-            class = svce = acct = svr = labl = ""
-        }
-        /^keychain:/ { flush() }
-        /^class: "genp"/ { class = "genp" }
-        /^class: "inet"/ { class = "inet" }
-        /"svce"</ { svce = val($0, "svce") }
-        /"acct"</ { acct = val($0, "acct") }
-        /"srvr"</ { svr = val($0, "srvr") }
-        /"labl"</ { labl = val($0, "labl") }
-        END { flush() }
-    ' "$RAW" | sort -u > "$LIST"
-    rm -f "$RAW"
-    KC_COUNT="$(wc -l < "$LIST" | tr -d ' ')"
+    if [ "$KC_RC" -ne 0 ]; then
+        KC_ROWS=""
+        return 1
+    fi
+    if [ -n "$KC_ROWS" ]; then
+        KC_COUNT=$(printf '%s\n' "$KC_ROWS" | awk 'END {print NR}')
+    fi
+    return 0
+}
+
+# Match the same selector, including its source keychain, without exposing it
+# in reports. The label is not part of security's deletion selector.
+keychain_match()
+{
+    while IFS='|' read -r allowed kind chain service account label _; do
+        [ "$kind" = "$kc_kind" ] && [ "$chain" = "$kc_chain" ] &&
+            [ "$account" = "$kc_account" ] && [ "$service" = "$kc_service" ] || continue
+        [ "$1" = any ] || { [ "$allowed" = yes ] && [ "$label" = "$kc_label" ]; }
+        return
+    done <<EOF
+$KC_ROWS
+EOF
+    return 1
+}
+
+keychain_delete()
+{
+    case "$kc_kind" in
+        genp) set -- delete-generic-password ;;
+        inet) set -- delete-internet-password ;;
+        *) return 1 ;;
+    esac
+    if [ -n "$kc_service" ]; then
+        set -- "$@" -s "$kc_service"
+    fi
+    as_user security "$@" -a "$kc_account" "$kc_chain" >/dev/null 2>&1
+}
+
+# Run all file operations in the user-owned BlobStore without root privileges.
+oneauth_files()
+{
+    case "$1" in ''|.*|*[!a-zA-Z0-9._-]*) return 1 ;; esac
+    blob="$USER_HOME/Library/Group Containers/UBF8T346G9.com.microsoft.oneauth/BlobStore"
+    probe=${2:-move}
+    found=0
+    physical_path "$blob" || return 1
+    [ -d "$blob" ] || return 0
+    set -- "$blob/${1}_avatar_metadata" "$blob/${1}_substrate_profile" "$blob/${1}_substrate_profile_metadata"
+    for part do
+        [ ! -L "$part" ] || return 1
+        [ -f "$part" ] && found=$((found + 1))
+    done
+    [ "$probe" = count ] && return 0
+    [ "$found" -gt 0 ] || return 0
+    [ "$AUTOMATIC" -eq 1 ] || ask "$(tx "Move this account’s OneAuth profile files to a backup?" "Перенести файлы профиля OneAuth этой учётной записи в резервную папку?")" n \
+        "$(tx "Files: $found. This may sign you out of other apps." "Файлов: $found. Возможен выход из других приложений.")" || return 0
+    as_user sh -c '
+        home=$1
+        shift
+        umask 077
+        folder=$(mktemp -d "$home/OfficeUninstall-OneAuth.XXXXXXXX") || exit 1
+        printf "%s\n" "$folder"
+        for file do
+            [ -f "$file" ] && [ ! -L "$file" ] || continue
+            target="$folder/${file##*/}"
+            mv -n "$file" "$target" && [ -f "$target" ] && [ ! -e "$file" ] || exit 1
+        done
+    ' sh "$USER_HOME" "$@" 2>/dev/null
 }
 
 keychain_cleanup()
 {
     title "$(tx "Keychain" "Связка ключей")"
     info "$(tx "Passwords are not read. macOS may ask you to allow the removal." "Пароли не читаются. macOS может запросить разрешение на удаление.")"
-    while IFS="|" read -r class svce acct svr labl; do
-        if [ "$class" = "genp" ]; then
-            desc="$(tx "password: service" "пароль: служба")='$svce' $(tx "account" "учётная запись")='$acct' $(tx "label" "метка")='$labl'"
+    kc_deleted=0
+    kc_skipped=0
+    kc_unavailable=0
+    kc_number=0
+    # The here-document holds the original selection while KC_ROWS is refreshed.
+    while IFS='|' read -r kc_safe kc_kind kc_chain kc_service kc_account kc_label category chain_number; do
+        [ -n "$kc_safe" ] || continue
+        kc_number=$((kc_number + 1))
+        if [ "$kc_safe" != yes ]; then
+            warn "$(tx "Ambiguous or incomplete entry skipped" "Пропущена неоднозначная или неполная запись") #$kc_number"
+            kc_skipped=$((kc_skipped + 1))
+            continue
+        fi
+        case "$kc_account" in
+            "Microsoft Office Identities Cache "[23]|"Microsoft Office Identities Settings "[23]) desc=$kc_account ;;
+            *)
+                hint=$(printf '%s\n' "${kc_account%%@*}" | awk '{
+                    if (length > 4) print substr($0,1,2) "…" substr($0,length-1)
+                    else print "…" substr($0,length)
+                }')
+                desc="$category ($hint)" ;;
+        esac
+        desc="$(tx "Keychain" "Связка") #$chain_number · $desc"
+        if [ "$AUTOMATIC" -ne 1 ] && ! ask "$(tx "Delete this keychain entry?" "Удалить эту запись связки ключей?")" n "#$kc_number $desc"; then
+            kc_skipped=$((kc_skipped + 1))
+            continue
+        fi
+        if ! keychain_scan; then
+            kc_unavailable=$((kc_unavailable + 1))
+        elif ! keychain_match unique; then
+            warn "$(tx "Entry changed or no longer unique. Skipped." "Запись изменилась или перестала быть уникальной. Пропускаем.")"
+            kc_skipped=$((kc_skipped + 1))
+        elif keychain_delete && keychain_scan && ! keychain_match any; then
+            ok "$(tx "Deleted" "Удалено")"
+            if [ "$kc_kind" = genp ] && [ "$kc_service" = OneAuthAccount ]; then
+                if ! oneauth_files "$kc_account"; then
+                    warn "$(tx "OneAuth files could not be isolated safely." "Не удалось безопасно перенести файлы OneAuth.")"
+                    AUTH_FAILED=1
+                fi
+            fi
+            kc_deleted=$((kc_deleted + 1))
+            REMOVED=$((REMOVED + 1))
         else
-            desc="$(tx "internet password: server" "интернет-пароль: сервер")='$svr' $(tx "account" "учётная запись")='$acct' $(tx "label" "метка")='$labl'"
+            fail "$(tx "Removal failed or could not be verified." "Удаление не выполнено или не подтверждено.")"
+            kc_unavailable=$((kc_unavailable + 1))
         fi
-        if ask "$(tx "Delete this keychain entry?" "Удалить эту запись связки ключей?")" n "$desc"; then
-            if [ "$class" = "genp" ]; then
-                as_user security delete-generic-password -s "$svce" ${acct:+-a "$acct"} >/dev/null 2>&1
-            else
-                as_user security delete-internet-password -s "$svr" ${acct:+-a "$acct"} >/dev/null 2>&1
-            fi
-            if [ $? -eq 0 ]; then
-                ok "$(tx "Deleted" "Удалено")"
-                REMOVED=$((REMOVED + 1))
-            else
-                fail "$(tx "Not deleted (cancelled or no access)" "Не удалено (отменено или нет доступа)")"
-            fi
-        fi
-    done < "$LIST"
-    rm -f "$LIST"
+    done <<EOF
+$KC_ROWS
+EOF
+    if keychain_scan; then
+        remaining=$KC_COUNT
+    else
+        remaining="?"
+        warn "$(tx "Keychain unavailable." "Связка ключей недоступна.")"
+    fi
+    if [ "$kc_unavailable" -gt 0 ] || [ "$KC_RC" -ne 0 ]; then AUTH_FAILED=1; fi
+    info "$(tx "Deleted" "Удалено"): $kc_deleted · $(tx "Skipped" "Пропущено"): $kc_skipped · $(tx "Unavailable or unverified" "Недоступно или не подтверждено"): $kc_unavailable · $(tx "Remaining" "Осталось"): $remaining"
 }
 
 # ---------------------------------------------------------------- disk access
@@ -953,10 +1348,298 @@ EOF
     done
 }
 
-# ---------------------------------------------------------------- main
-# Cleanup of temporary files on exit
-trap 'spin_stop; [ -n "${LIST:-}" ] && rm -f "$LIST"' EXIT
+# ---------------------------------------------------------------- workflows
+license_report()
+{
+    info "$(tx "License files" "Файлы лицензий") · Perpetual: $PERPETUAL_COUNT · plist: $PLIST_COUNT"
+    if [ "$LICENSE_SKIPPED" -eq 1 ]; then
+        warn "$(tx "Some license paths are unsafe or unreadable and were skipped." "Часть путей лицензий небезопасна или недоступна и пропущена.")"
+    fi
+    v3=0
+    [ -f "$V3_DAEMON" ] && v3=$((v3 + 1))
+    [ -f "$V3_HELPER" ] && v3=$((v3 + 1))
+    pkgutil --pkg-info com.microsoft.pkg.licensing.v3 >/dev/null 2>&1 && v3=$((v3 + 1))
+    info "Licensing V3: $v3/3 ($(tx "daemon, helper, receipt" "служба, помощник, чек установки"))"
+}
 
+keychain_report()
+{
+    if [ "$KC_RC" -eq 0 ]; then
+        info "$(tx "Keychain entries" "Записей в связке ключей"): $KC_COUNT"
+    else
+        warn "$(tx "Keychain unavailable (locked or no graphical session)." "Связка ключей недоступна (заблокирована или нет графической сессии).")"
+    fi
+}
+
+offer_keychain()
+{
+    if [ "$KC_COUNT" -gt 0 ] && ask "$(tx "Delete selected Microsoft / Office keychain entries?" "Удалить выбранные записи Microsoft / Office из связки ключей?")" n \
+        "$(tx "Confirm each entry separately. This may sign you out of other apps." "Каждую запись нужно подтвердить отдельно. Возможен выход из других приложений.")"; then
+        office_closed || return 1
+        keychain_cleanup
+        return "$AUTH_FAILED"
+    fi
+}
+
+scan_office()
+{
+    FOUND_SYSTEM=0
+    FOUND_PROFILE=0
+    FOUND_PERSONAL=0
+    FOUND_ONEDRIVE=0
+    FOUND_DEFENDER=0
+    spin_start "$(tx "Checking what is installed..." "Проверяем, что есть на компьютере...")"
+    MODE=scan
+    remove_all
+    MODE=run
+    while IFS= read -r p; do
+        [ -e "$p" ] && FOUND_PERSONAL=$((FOUND_PERSONAL + 1))
+    done <<EOF
+$PERSONAL
+EOF
+    # Keep widget candidates separate from the deletion list.
+    widgets=0
+    for widget in "$USER_HOME/Library/Containers"/com.microsoft.*[Ww]idget*; do
+        [ -e "$widget" ] || continue
+        case "${widget##*/}" in
+            com.microsoft.Outlook.*|com.microsoft.Word.*|com.microsoft.Excel.*|com.microsoft.Powerpoint.*|com.microsoft.PowerPoint.*|com.microsoft.OneNote.*|com.microsoft.Office.*)
+                widgets=$((widgets + 1)) ;;
+        esac
+    done
+    keychain_scan
+    spin_stop
+    title "$(tx "Check result" "Результат проверки")"
+    info "$(tx "System components found" "Найдено системных компонентов"): $FOUND_SYSTEM"
+    info "$(tx "Items in the user profile" "Элементов в профиле пользователя"): $FOUND_PROFILE ($(tx "Outlook data" "данные Outlook"): $FOUND_PERSONAL)"
+    info "$(tx "OneDrive components found" "Найдено компонентов OneDrive"): $FOUND_ONEDRIVE"
+    info "$(tx "Microsoft Defender components found" "Найдено компонентов Microsoft Defender"): $FOUND_DEFENDER"
+    info "$(tx "Widget containers" "Контейнеры виджетов"): $widgets ($(tx "report only" "только проверка"))"
+    license_report
+    keychain_report
+}
+
+# Verify the contents of every original Outlook folder before allowing removal.
+# Container metadata is maintained by macOS and deliberately excluded by do_backup.
+mail_copy_matches()
+(
+    [ -n "$BACKUP" ] || return 1
+    copy="$BACKUP/${1##*/}"
+    physical_path "$1" && physical_path "$copy" && [ -d "$copy" ] &&
+        diff -qr -x .com.apple.containermanagerd.metadata.plist "$1" "$copy" >/dev/null 2>&1
+)
+
+mail_backup_verified()
+{
+    KEEP_MAIL=1
+    BACKUP=""
+    [ "$FOUND_PERSONAL" -gt 0 ] || { PROTECT_PERSONAL=1; return 0; }
+    do_backup && [ "$COPIED" -eq "$FOUND_PERSONAL" ] || return 1
+    checked=0
+    while IFS= read -r original; do
+        [ -e "$original" ] || continue
+        mail_copy_matches "$original" || return 1
+        checked=$((checked + 1))
+    done <<EOF
+$PERSONAL
+EOF
+    [ "$checked" -eq "$FOUND_PERSONAL" ]
+}
+
+# Check only the three files belonging to each selected account, including after
+# its keychain record is gone. Do not look up arbitrary files by a partial ID.
+oneauth_count()
+{
+    ONEAUTH_COUNT=0
+    identities=0
+    accounts=0
+    skipped=0
+    while IFS='|' read -r safe kind chain service account rest; do
+        [ -n "$safe" ] || continue
+        if [ "$safe" != yes ]; then skipped=$((skipped + 1)); continue; fi
+        if [ "$service" != OneAuthAccount ]; then identities=$((identities + 1)); continue; fi
+        accounts=$((accounts + 1))
+        oneauth_files "$account" count || return 1
+        ONEAUTH_COUNT=$((ONEAUTH_COUNT + found))
+    done <<EOF
+$1
+EOF
+    info "Office Identities: $identities · OneAuthAccount: $accounts · $(tx "Skipped" "Пропущено"): $skipped"
+    info "$(tx "Matching OneAuth files" "Файлы выбранных учётных записей OneAuth"): $ONEAUTH_COUNT"
+}
+
+auto_scan()
+{
+    if [ "$1" = --reset ]; then
+        license_scan
+        keychain_scan
+        license_report
+        keychain_report
+    else
+        scan_office
+    fi
+    [ "$KC_RC" -eq 0 ] && [ "$LICENSE_SKIPPED" -eq 0 ]
+}
+
+automatic_cleanup()
+{
+    AUTOMATIC=1
+    if [ "$1" != --reset ] && ! can_read_tcc; then
+        fail "$(tx "Grant Full Disk Access to your terminal before automatic removal." "Перед автоматическим удалением предоставьте терминалу полный доступ к диску.")"
+        return 1
+    fi
+    auto_scan "$1" || return 1
+    selected_rows=$KC_ROWS
+    if ! oneauth_count "$selected_rows"; then
+        fail "$(tx "Cannot safely identify OneAuth files. Use selective removal." "Не удалось безопасно определить файлы OneAuth. Используйте выборочное удаление.")"
+        return 1
+    fi
+    if [ -z "$LICENSE_ITEMS" ] && [ "$KC_COUNT" -eq 0 ] &&
+       [ "$FOUND_PROFILE" -eq 0 ] && [ "$FOUND_SYSTEM" -eq 0 ]; then
+        info "$(tx "Nothing to remove in this scenario." "Для этого сценария ничего не найдено.")"
+        return 0
+    fi
+    title "$(tx "Planned changes" "Что изменится")"
+    case "$1" in
+        --reset)
+            info "$(tx "Keep Office, Outlook mail and services." "Приложения Office, почта Outlook и службы останутся на месте.")" ;;
+        --keep-mail)
+            info "$(tx "Back up Outlook to the Desktop and verify it before removing Office, MAU and the local profile." "Сначала скопируем Outlook на Рабочий стол и проверим копию. Затем удалим Office, MAU и локальный профиль.")" ;;
+        --clean)
+            warn "$(tx "Remove Office, MAU and the local profile. Local Outlook mail will be permanently deleted without a backup." "Удалим Office, MAU и локальный профиль. Локальная почта Outlook будет удалена безвозвратно без резервной копии.")" ;;
+    esac
+    info "$(tx "Keep OneDrive and Defender." "OneDrive и Defender останутся на месте.")"
+    warn "$(tx "Move system licenses to a backup. Reactivation may be required for all users." "Перенесём системные лицензии в резервную папку. Повторная активация может потребоваться всем пользователям.")"
+    warn "$(tx "Delete unique Office Identities and OneAuthAccount entries for every account in this profile and move matching OneAuth files to backups. This may sign you out of other apps." "Удалим однозначно определённые записи Office Identities и OneAuthAccount для всех учётных записей этого профиля и перенесём связанные файлы OneAuth в резервные папки. Возможен выход из других приложений.")"
+    ask "$(tx "Apply these changes?" "Выполнить эти действия?")" n || return 0
+    office_closed || return 1
+    if [ "$1" = --keep-mail ]; then
+        if ! mail_backup_verified; then
+            fail "$(tx "Could not verify the Outlook backup. Removal cancelled." "Не удалось проверить копию Outlook. Удаление отменено.")"
+            return 1
+        fi
+        office_closed || return 1
+    fi
+    isolate_licenses || return 1
+    if [ "$1" != --reset ]; then
+        DO_SYSTEM=1
+        CLEAN_PROFILE=1
+        stop_services
+        remove_all
+    fi
+    if [ "$KC_COUNT" -gt 0 ]; then keychain_cleanup; fi
+
+    title "$(tx "Verification" "Повторная проверка")"
+    info "$(tx "Items removed" "Удалено элементов"): $REMOVED · $(tx "License items moved" "Перенесено объектов лицензий"): $LICENSE_MOVED"
+    if ! auto_scan "$1" || ! oneauth_count "$selected_rows" ||
+       [ "$AUTH_FAILED" -ne 0 ] || [ "$KC_COUNT" -ne 0 ] || [ "$ONEAUTH_COUNT" -ne 0 ] ||
+       [ -n "$LICENSE_ITEMS" ] || [ "$FOUND_PROFILE" -ne 0 ] || [ "$FOUND_SYSTEM" -ne 0 ]; then
+        warn "$(tx "Cleanup incomplete. Review the remaining items above." "Очистка не завершена. Проверьте оставшиеся элементы выше.")"
+        return 1
+    fi
+    if [ "$1" = --reset ]; then
+        ok "$(tx "No targeted license or sign-in entries remain. For LTSC, run your organization’s VL Serializer." "Проверенные лицензии и записи входа больше не найдены. Для LTSC запустите корпоративный VL Serializer.")"
+    else
+        ok "$(tx "Office cleanup complete. Restart before reinstalling." "Очистка Office завершена. Перезагрузите Mac перед переустановкой.")"
+    fi
+}
+
+choose_license_backup()
+{
+    set --
+    for folder in "$LICENSE_VAULT"/OfficeUninstall-Licenses.????????; do
+        valid_backup "$folder" || continue
+        [ -n "$(find "$folder" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ] || continue
+        set -- "$@" "$folder"
+        info "$#. $folder"
+    done
+    if [ "$#" -eq 0 ]; then
+        info "$(tx "No license backups found." "Резервных копий лицензий нет.")"
+        return 0
+    fi
+    printf '%s ' "$(tx "Backup number (Enter to cancel)" "Номер копии (Enter для отмены)")"
+    IFS= read -r choice < /dev/tty || return 1
+    case "$choice" in ''|0) return 0 ;; esac
+    number=0
+    for folder do
+        number=$((number + 1))
+        if [ "$choice" = "$number" ]; then
+            restore_licenses "$folder"
+            return
+        fi
+    done
+    fail "$(tx "Unknown backup number." "Копии с таким номером нет.")"
+    return 1
+}
+
+scenario_menu()
+{
+    title "$(tx "Choose a scenario" "Выберите сценарий")"
+    info "$(tx "1. Diagnostics only" "1. Диагностика без изменений")"
+    info "$(tx "2. Reset licenses and sign-in" "2. Сброс лицензий и авторизации")"
+    info "$(tx "3. Uninstall Office and back up Outlook mail" "3. Удаление Office с резервной копией почты Outlook")"
+    info "$(tx "4. Uninstall Office and delete local mail" "4. Удаление Office начисто, включая локальную почту")"
+    info "$(tx "5. Selective removal (including optional OneDrive and Defender)" "5. Выборочное удаление (в том числе OneDrive и Defender)")"
+    info "$(tx "6. Restore licenses" "6. Восстановление лицензий")"
+    info "$(tx "0. Exit" "0. Выход")"
+    while :; do
+        printf '  %s ' "$(tx "Choice [0]" "Ваш выбор [0]")"
+        IFS= read -r choice < /dev/tty || exit 1
+        case "$choice" in
+            ''|0) exit 0 ;;
+            1) run_mode --scan ;;
+            2) run_mode --reset ;;
+            3) run_mode --keep-mail ;;
+            4) run_mode --clean ;;
+            5) return 0 ;;
+            6) choose_license_backup; exit $? ;;
+            *) warn "$(tx "Enter a number from 0 to 6." "Введите число от 0 до 6.")" ;;
+        esac
+    done
+}
+
+# Only selective removal returns to the individual uninstall questions.
+run_mode()
+{
+    if [ "$#" -eq 0 ]; then scenario_menu; return; fi
+    case "$1" in
+        --reset|--keep-mail|--clean)
+            if [ "$#" -eq 1 ]; then
+                automatic_cleanup "$1"
+                exit $?
+            fi ;;
+        --uninstall) [ "$#" -eq 1 ] && return 0 ;;
+        --scan)
+            if [ "$#" -eq 1 ]; then
+                scan_office
+                [ "$LICENSE_SKIPPED" -eq 0 ] || exit 1
+                exit "$KC_RC"
+            fi ;;
+        --reset-licenses)
+            if [ "$#" -eq 1 ]; then
+                license_scan
+                license_report
+                isolate_licenses || exit 1
+                exit "$LICENSE_SKIPPED"
+            fi ;;
+        --restore-licenses)
+            if [ "$#" -eq 2 ]; then
+                restore_licenses "$2" && exit 0
+                fail "$(tx "License restore incomplete. Check the backup path and conflicts." "Восстановление лицензий не завершено. Проверьте путь резервной папки и конфликты.")"
+                exit 1
+            fi ;;
+        --reset-auth)
+            if [ "$#" -eq 1 ]; then
+                keychain_scan
+                keychain_report
+                offer_keychain || exit 1
+                exit "$KC_RC"
+            fi ;;
+    esac
+    printf '%s\n' 'sh office_uninstaller.sh [--scan | --reset | --keep-mail | --clean | --reset-licenses | --restore-licenses DIR | --reset-auth | --uninstall]' >&2
+    exit 2
+}
+
+# ---------------------------------------------------------------- main
 [ -t 1 ] && clear
 title "$(tx "Microsoft Office for Mac uninstaller" "Удаление Microsoft Office для Mac")"
 info "$(tx "Versions: 2021 / 2024 / 365 (2011 / 2016 / 2019 not tested)" "Версии: 2021 / 2024 / 365 (2011 / 2016 / 2019 не проверялись)")"
@@ -964,27 +1647,8 @@ info "$(tx "User" "Пользователь"): $TARGET_USER"
 info "$(tx "Home" "Домашняя папка"): $USER_HOME"
 info "$(tx "Language" "Язык"): $LANG_UI   $(tx "Script version" "Версия скрипта"): $SCRIPT_VERSION"
 
-
-
-# ---- 1. check what exists before asking anything
-# Running Office apps lock their files and recreate settings on exit: ask to close them first.
-RUNNING=""
-for proc in "Microsoft Word" "Microsoft Excel" "Microsoft PowerPoint" "Microsoft Outlook" "Microsoft OneNote"; do
-    if pgrep -x "$proc" >/dev/null 2>&1; then
-        RUNNING="$RUNNING
-$proc"
-    fi
-done
-RUNNING="$(printf '%s\n' "$RUNNING" | grep .)"
-if [ -n "$RUNNING" ]; then
-    title "$(tx "Office applications are running" "Запущены приложения Office")"
-    printf '%s\n' "$RUNNING" | while IFS= read -r proc; do
-        warn "$proc"
-    done
-    info "$(tx "Quit them (Cmd+Q), save your documents, and run the script again." "Закройте их (Cmd+Q), сохраните документы и запустите скрипт повторно.")"
-    printf '\n'
-    exit 1
-fi
+run_mode "$@"
+office_closed || exit 1
 
 # Full Disk Access first: without it macOS hides the contents of app containers and the
 # scan cannot find all leftovers.
@@ -993,29 +1657,9 @@ printf '\n'
 if [ "$NO_FDA" -eq 1 ]; then
     info "$(tx "macOS may ask: 'Terminal wants to access data of other apps'. Click Allow: nothing is removed at this step." "macOS может спросить: «Терминал запрашивает доступ к данным других приложений». Нажмите «Разрешить»: на этом шаге ничего не удаляется.")"
 fi
-spin_start "$(tx "Checking what is installed..." "Проверяем, что есть на компьютере...")"
-MODE=scan
-remove_all
-MODE=run
-while IFS= read -r p; do
-    [ -e "$p" ] && FOUND_PERSONAL=$((FOUND_PERSONAL + 1))
-done <<EOF
-$PERSONAL
-EOF
-keychain_scan
-spin_stop
+scan_office
 
-title "$(tx "Check result" "Результат проверки")"
-info "$(tx "System components found" "Найдено системных компонентов"): $FOUND_SYSTEM"
-info "$(tx "Items in the user profile" "Элементов в профиле пользователя"): $FOUND_PROFILE ($(tx "Outlook data" "данные Outlook"): $FOUND_PERSONAL)"
-info "$(tx "Microsoft Defender components found" "Найдено компонентов Microsoft Defender"): $FOUND_DEFENDER"
-if [ "$KC_RC" -eq 0 ]; then
-    info "$(tx "Keychain entries" "Записей в связке ключей"): $KC_COUNT"
-else
-    info "$(tx "Keychain entries: could not check (locked or no graphical session)" "Записи в связке ключей: проверить не удалось (связка заблокирована или нет графической сессии)")"
-fi
-
-if [ "$FOUND_SYSTEM" -eq 0 ] && [ "$FOUND_PROFILE" -eq 0 ] && [ "$FOUND_DEFENDER" -eq 0 ] && [ "$KC_COUNT" -eq 0 ] && [ "$KC_RC" -eq 0 ]; then
+if [ -z "$LICENSE_ITEMS" ] && [ "$LICENSE_SKIPPED" -eq 0 ] && [ "$widgets" -eq 0 ] && [ "$FOUND_ONEDRIVE" -eq 0 ] && [ "$FOUND_SYSTEM" -eq 0 ] && [ "$FOUND_PROFILE" -eq 0 ] && [ "$FOUND_DEFENDER" -eq 0 ] && [ "$KC_COUNT" -eq 0 ] && [ "$KC_RC" -eq 0 ]; then
     printf '\n%s%s%s%s\n\n' "$BOLD" "$GREEN" "$(tx "No traces of Microsoft Office or Defender found, nothing to remove." "Следов Microsoft Office и Defender не найдено, удалять нечего.")" "$RESET"
     exit 0
 fi
@@ -1035,9 +1679,13 @@ fi
 
 if [ "$FOUND_SYSTEM" -gt 0 ] && ask "$(tx "Remove Microsoft Office and all other components?" "Удалить Microsoft Office и все остальные компоненты?")" y \
 "$(tx "Found: $FOUND_SYSTEM component(s): applications, settings and licensing helpers, containers,
-Application Support, caches and logs, Automator actions, receipts, fonts and OneDrive." "Найдено компонентов: $FOUND_SYSTEM: приложения, настройки и службы лицензирования, контейнеры,
-Application Support, кэши и логи, действия Automator, чеки установки, шрифты и OneDrive.")"; then
+Application Support, caches and logs, Automator actions, receipts and fonts." "Найдено компонентов: $FOUND_SYSTEM: приложения, настройки и службы лицензирования, контейнеры,
+Application Support, кэши и логи, действия Automator, чеки установки и шрифты.")"; then
     DO_SYSTEM=1
+fi
+
+if [ "$FOUND_ONEDRIVE" -gt 0 ] && ask "$(tx "Remove OneDrive and its settings?" "Удалить OneDrive и его настройки?")" n; then
+    DO_ONEDRIVE=1
 fi
 
 if [ "$FOUND_DEFENDER" -gt 0 ] && ask "$(tx "Remove Microsoft Defender?" "Удалить Microsoft Defender?")" n \
@@ -1048,7 +1696,8 @@ Defender не входит в Office: после удаления компьют
 fi
 
 # ---- 3. removal
-if [ "$CLEAN_PROFILE" -eq 1 ] || [ "$DO_SYSTEM" -eq 1 ] || [ "$DO_DEFENDER" -eq 1 ]; then
+isolate_licenses || exit 1
+if [ "$CLEAN_PROFILE" -eq 1 ] || [ "$DO_SYSTEM" -eq 1 ] || [ "$DO_DEFENDER" -eq 1 ] || [ "$DO_ONEDRIVE" -eq 1 ]; then
     if [ "$DO_BACKUP" -eq 1 ] && ! do_backup; then
         if ! ask "$(tx "Remove Outlook data without a complete backup?" "Удалить данные Outlook без полной резервной копии?")" n \
         "$(tx "Check the reasons above (Full Disk Access for Terminal, restart Terminal) and run the script again." "Проверьте причины выше (полный доступ к диску для Terminal, перезапуск Terminal) и запустите скрипт снова.")"; then
@@ -1060,7 +1709,7 @@ if [ "$CLEAN_PROFILE" -eq 1 ] || [ "$DO_SYSTEM" -eq 1 ] || [ "$DO_DEFENDER" -eq 
         printf '\n'
         warn "$(tx "macOS may show: 'Terminal wants to access data of other apps'. Click Allow, otherwise app containers cannot be removed." "macOS может показать окно «Терминал запрашивает доступ к данным других приложений». Нажмите «Разрешить», иначе контейнеры приложений не удалятся.")"
     fi
-    [ "$DO_SYSTEM" -eq 1 ] && stop_services
+    stop_services
     remove_all
     retry_failed
 fi
@@ -1070,12 +1719,7 @@ if [ "$FOUND_PROFILE" -gt 0 ] && [ "$CLEAN_PROFILE" -eq 0 ]; then
 fi
 
 # ---- 4. keychain
-KEYCHAIN_DONE=0
-if [ "$KC_COUNT" -gt 0 ] && ask "$(tx "Delete Microsoft account / Office entries from the keychain?" "Удалить из связки ключей записи аккаунта Microsoft / Office?")" n \
-"$(tx "Found: $KC_COUNT entry(ies). They are shown one by one, you confirm each deletion." "Найдено записей: $KC_COUNT. Они показываются по одной, каждое удаление подтверждается отдельно.")"; then
-    keychain_cleanup
-    KEYCHAIN_DONE=1
-fi
+offer_keychain || AUTH_FAILED=1
 
 # ---------------------------------------------------------------- summary
 if [ "$REMOVED" -gt 0 ]; then
@@ -1084,11 +1728,13 @@ else
     printf '\n%s\n' "$(tx "Nothing was removed." "Ничего не удалено.")"
 fi
 
-if [ "$REMOVED" -gt 0 ] || [ "$KEYCHAIN_DONE" -eq 0 ]; then
+if [ "$LICENSE_MOVED" -gt 0 ]; then
+    info "$(tx "License items moved" "Перенесено объектов лицензий"): $LICENSE_MOVED"
+fi
+if [ "$REMOVED" -gt 0 ] || [ "$KC_COUNT" -gt 0 ] || [ "$KC_RC" -ne 0 ]; then
     title "$(tx "Finish the uninstall manually" "Завершите удаление вручную")"
-    if [ "$KEYCHAIN_DONE" -eq 0 ] && { [ "$KC_COUNT" -gt 0 ] || [ "$KC_RC" -ne 0 ]; }; then
-        info "$(tx "1. Open Keychain Access and remove the entries \"Microsoft Office Identities Cache 2\" and \"Microsoft Office Identities Settings 2\"." "1. Откройте «Связку ключей» и удалите записи «Microsoft Office Identities Cache 2» и «Microsoft Office Identities Settings 2».")"
-        info "$(tx "   Search the keychain for \"ADAL\" and remove all matching entries." "   Найдите все записи со словом «ADAL» и удалите их.")"
+    if [ "$KC_COUNT" -gt 0 ] || [ "$KC_RC" -ne 0 ]; then
+        info "$(tx "Review remaining Office Identities Cache and Settings (2 or 3) in Keychain Access before making any changes." "В «Связке ключей» проверьте оставшиеся записи Office Identities Cache и Settings версий 2 и 3 перед изменениями.")"
     fi
     if [ "$REMOVED" -gt 0 ]; then
         if [ "$DOCK_FAILED" -gt 0 ]; then
@@ -1104,3 +1750,4 @@ if [ "$FDA_GRANTED_NOW" -eq 1 ]; then
     info "$(tx "You can turn it off: System Settings > Privacy & Security > Full Disk Access > switch off $(terminal_app_name)." "Его можно отключить: Системные настройки > Конфиденциальность и безопасность > Полный доступ к диску > выключите переключатель рядом с $(terminal_app_name).")"
 fi
 printf '\n'
+exit "$AUTH_FAILED"

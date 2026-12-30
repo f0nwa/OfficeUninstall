@@ -19,11 +19,10 @@
 ## Что делает
 
 - Перед вопросами проверяет, что реально осталось: системные файлы, профиль, данные Outlook, чеки установки, связку ключей, иконки Dock.
-- Затрагивает только Office, OneDrive и (по отдельному вопросу) Microsoft Defender: профили и настройки Edge, VS Code, Teams и других продуктов Microsoft остаются нетронутыми.
-- Делает резервную копию данных Outlook перед удалением и не удаляет их без вашего согласия.
-- Удаляет иконки Office из Dock (закреплённые и «недавние»), чеки установки (`pkgutil`) и фоновые службы.
-- Записи связки ключей удаляет по одной, с подтверждением каждой; пароли не читает.
-- Просит закрыть запущенные приложения Office и выдать «Полный доступ к диску» до начала работы, при необходимости открывает нужные Системные настройки.
+- Предлагает автоматические сценарии с одним подтверждением и выборочное удаление. После автоматической очистки повторяет проверку.
+- Вариант с сохранением почты сверяет копию Outlook с оригиналом до удаления.
+- OneDrive и Defender можно удалить по отдельности в выборочном режиме.
+- Пароли не читает. Для автоматической очистки использует только однозначно определённые записи Office Identities и OneAuthAccount.
 - Язык интерфейса выбирается по языку macOS: русский или английский.
 
 ## Использование
@@ -36,14 +35,22 @@ sh -c "$(curl -fsSL https://raw.githubusercontent.com/f0nwa/OfficeUninstall/mast
 
 В начале скрипт предупредит, что сейчас потребуется локальный пароль от вашей учётной записи macOS (при вводе символы не отображаются), и сам запросит права администратора. Запуск с `sudo sh -c "…"` тоже работает, а `sudo su` **не нужен**: скрипт сам определяет настоящего пользователя.
 
-Дальше он задаёт вопросы, вам остаётся отвечать `д` или `н` (можно и `y`/`n`; Enter выбирает вариант по умолчанию):
+Скрипт покажет меню. Введите номер пункта. Нажмите Enter или 0, чтобы выйти. Для запуска из папки проекта используйте `sh office_uninstaller.sh`. Можно сразу добавить параметр из таблицы.
 
-1. **Удалять ли данные Office из пользовательского профиля** (`~/Library` и локальные данные Outlook). По умолчанию «нет». Если «да», дополнительно предлагается копия данных Outlook на Рабочий стол.
-2. **Удалить Microsoft Office и все остальные компоненты**: приложения, настройки, контейнеры, кэши, Automator, шрифты, OneDrive и иконки Office из Dock.
-3. **Удалить ли Microsoft Defender**, если он найден. Defender ставится одним пакетом (`com.microsoft.wdav`): скрипт запускает его официальный деинсталлятор, затем убирает остатки (приложение, службы `com.microsoft.fresno`/`com.microsoft.wdav.*`, настройки, логи, чек установки). По умолчанию «нет»: после удаления компьютер остаётся без защиты Defender. Если у Defender включена защита от изменений (Tamper Protection) или он управляется MDM, macOS может не дать удалить часть файлов.
-4. **Искать ли записи Microsoft/Office в связке ключей.** По умолчанию «нет». Скрипт показывает найденные записи без чтения паролей и спрашивает про каждую.
+| Пункт | Сценарий | Параметр |
+|---|---|---|
+| 1 | Проверить установку без изменений | `--scan` |
+| 2 | Сбросить лицензии и вход, сохранить приложения и почту | `--reset` |
+| 3 | Скопировать Outlook на Рабочий стол, проверить копию и удалить Office с локальным профилем | `--keep-mail` |
+| 4 | Удалить Office и **безвозвратно удалить локальную почту без копии** | `--clean` |
+| 5 | Выбрать отдельные компоненты, включая OneDrive и Defender, подтвердить каждую запись связки ключей | `--uninstall` |
+| 6 | Выбрать резервную копию и восстановить лицензии без перезаписи новых | `--restore-licenses ПУТЬ` |
 
-Локальные данные Outlook (`UBF8T346G9.Office`, `com.microsoft.Outlook`) удаляются только вместе с профилем и только если вы явно согласились на это в первом вопросе.
+**Пункты 2–4** показывают план и запрашивают одно подтверждение. По умолчанию ответ «нет». macOS может отдельно запросить разрешения. Для пунктов 3 и 4 потребуется полный доступ к диску. Оба удаляют Microsoft AutoUpdate. При ошибке проверки копии в пункте 3 удаление отменяется.
+
+Лицензии переносятся в резервную папку для всего Mac. Скрипт удаляет подходящие записи входа всех учётных записей текущего профиля и переносит связанные файлы OneAuth. Возможен выход из других приложений Microsoft. OneDrive и Defender остаются установленными. Пункт 6 восстанавливает только лицензии.
+
+Для [перехода на LTSC без переустановки](docs/userguide/reinstall-office.md#переход-на-office-ltsc-standard-2024-без-переустановки) используйте пункт 2. Если нужно сохранить вход, запустите `sh office_uninstaller.sh --reset-licenses`. Для выборочного сброса входа без изменения лицензий есть `--reset-auth`.
 
 После удаления рекомендуется перезагрузить компьютер, особенно перед повторной установкой Office; в остальных случаях это необязательно.
 
@@ -130,9 +137,9 @@ sh -c "$(curl -fsSL https://raw.githubusercontent.com/f0nwa/OfficeUninstall/mast
 **Как активировать.** Активировать Office нужно до работы с Outlook: без активации почтовым ящиком воспользоваться не получится.
 
 - **Microsoft 365 (подписка).** Запустите любое приложение Office и войдите в учётную запись с активной подпиской.
-- **Office LTSC 2024 и 2021 для Mac по корпоративной лицензии.** Активирует Volume License (VL) Serializer: пакет `.pkg`, который запускают на Mac с установленным Office. Скачать его может только администратор корпоративного лицензирования: [Microsoft 365 admin center](https://admin.microsoft.com/) → Billing → Your products → Volume licensing → вкладка Download and keys, поиск «Office LTSC Standard for Mac 2024» или «2021». Подробности в [документации Microsoft](https://learn.microsoft.com/en-us/microsoft-365-apps/mac/volume-license-serializer). Лицензия лежит в `/Library/Preferences/com.microsoft.office.licensingV2.plist` и привязана к серийному номеру загрузочного диска, поэтому перенести её на другой Mac нельзя.
+- **Office LTSC 2024 и 2021 для Mac по корпоративной лицензии.** Активирует Volume License (VL) Serializer: пакет `.pkg`, который запускают на Mac с установленным Office. Скачать его может только администратор корпоративного лицензирования: [Microsoft 365 admin center](https://admin.microsoft.com/) → Billing → Your products → Volume licensing → вкладка Download and keys, поиск «Office LTSC Standard for Mac 2024» или «2021». Подробности в [документации Microsoft](https://learn.microsoft.com/en-us/microsoft-365-apps/mac/volume-license-serializer). Скрипт проверяет файлы лицензий в `/Library/Preferences/` и каталоги `/Library/Microsoft/Office/Licenses/*/Perpetual/`.
 
-`office_uninstaller.sh` удаляет и этот файл лицензии, так что после переустановки Office LTSC нужно запустить VL Serializer ещё раз. Для подписки Microsoft 365 достаточно снова войти в учётную запись.
+После переноса лицензий в резервную папку снова запустите VL Serializer для активации Office LTSC. Для подписки Microsoft 365 достаточно снова войти в учётную запись.
 
 ## Другие решения
 
@@ -183,11 +190,10 @@ The scripts were tested on Office 2021, 2024 and 365. The paths of older version
 ### What it does
 
 - Before asking anything it checks what is actually left: system files, profile, Outlook data, installer receipts, keychain, Dock icons.
-- Touches only Office, OneDrive and (as a separate question) Microsoft Defender: profiles and settings of Edge, VS Code, Teams and other Microsoft products are left alone.
-- Makes a backup of Outlook data before removal and does not remove it without your consent.
-- Removes Office icons from the Dock (pinned and "recent"), installer receipts (`pkgutil`) and background services.
-- Keychain entries are removed one by one, each with a confirmation; passwords are never read.
-- Asks you to quit running Office apps and to grant "Full Disk Access" before starting, and opens the needed System Settings pane when necessary.
+- Offers automatic scenarios with a single confirmation and selective removal. Automatic cleanup ends with a second scan.
+- The mail backup scenario compares the Outlook backup with the original before removal.
+- OneDrive and Defender can be removed separately in selective mode.
+- Passwords are never read. Automatic cleanup targets only uniquely identified Office Identities and OneAuthAccount entries.
 - The interface language follows macOS: Russian or English.
 
 ### Usage
@@ -200,14 +206,22 @@ sh -c "$(curl -fsSL https://raw.githubusercontent.com/f0nwa/OfficeUninstall/mast
 
 At the start the script warns that you will need the local password of your macOS account (characters are not shown while typing) and requests administrator rights itself. Running it as `sudo sh -c "…"` works too, and `sudo su` is **not** needed: the script detects the real user itself.
 
-Then it asks questions, you only confirm with `y` or `n` (`д`/`н` also work; Enter picks the default):
+Enter a menu number or press Enter or 0 to exit. For a local copy, run `sh office_uninstaller.sh` in the project folder. To go straight to a scenario, append the corresponding option.
 
-1. **Whether to remove Office data from the user profile** (`~/Library` and local Outlook data). Default "no". If "yes", a backup copy of the Outlook data to the Desktop is offered.
-2. **Remove Microsoft Office and all other components**: apps, settings, containers, caches, Automator actions, fonts, OneDrive, and Office icons from the Dock.
-3. **Whether to remove Microsoft Defender**, if found. Defender is installed as a single package (`com.microsoft.wdav`): the script runs its official uninstaller, then removes the leftovers (app, `com.microsoft.fresno`/`com.microsoft.wdav.*` services, settings, logs, installer receipt). Default "no": the computer has no Defender protection afterwards. If Tamper Protection is on or Defender is managed by MDM, macOS may refuse to remove some files.
-4. **Whether to search the keychain for Microsoft/Office entries.** Default "no". The script lists found entries without reading passwords and asks about each one.
+| Menu | Scenario | Option |
+|---|---|---|
+| 1 | Scan without changing anything | `--scan` |
+| 2 | Reset licenses and sign-in while keeping applications and mail | `--reset` |
+| 3 | Back up Outlook to the Desktop, verify it, then remove Office and the local profile | `--keep-mail` |
+| 4 | Remove Office and **permanently delete local mail without a backup** | `--clean` |
+| 5 | Select components individually, including OneDrive and Defender, and confirm each keychain entry | `--uninstall` |
+| 6 | Select a license backup and restore without overwriting newer licenses | `--restore-licenses PATH` |
 
-Local Outlook data (`UBF8T346G9.Office`, `com.microsoft.Outlook`) is removed only together with the profile, and only if you explicitly agreed in the first question.
+**Options 2–4** show the plan and ask for a single confirmation. The default is “no”. macOS may request additional permissions. Options 3 and 4 require Full Disk Access and remove Microsoft AutoUpdate. Option 3 cancels removal if backup verification fails.
+
+License changes affect all Mac users. The script removes matching sign-in entries for all accounts in the current profile and moves associated OneAuth files to backups. Other Microsoft apps may sign you out. OneDrive and Defender stay installed. Option 6 restores licenses only.
+
+To [switch to LTSC without reinstalling](docs/userguide/reinstall-office.md#switching-to-office-ltsc-standard-2024-without-reinstalling), choose option 2. Run `sh office_uninstaller.sh --reset-licenses` to keep sign-in entries or use `--reset-auth` for selective sign-in cleanup without changing licenses.
 
 Restarting the computer afterwards is recommended, especially before reinstalling Office; otherwise it is not required.
 
@@ -294,9 +308,9 @@ Good to know:
 **How to activate.** Office must be activated before you use Outlook: without activation the mailbox cannot be used.
 
 - **Microsoft 365 (subscription).** Launch any Office app and sign in with an account that has an active subscription.
-- **Office LTSC 2024 and 2021 for Mac under a volume license.** Activated by the Volume License (VL) Serializer: a `.pkg` package that you run on a Mac where Office is installed. Only a volume licensing administrator can download it: [Microsoft 365 admin center](https://admin.microsoft.com/) → Billing → Your products → Volume licensing → the Download and keys tab, search for "Office LTSC Standard for Mac 2024" or "2021". Details are in [Microsoft's documentation](https://learn.microsoft.com/en-us/microsoft-365-apps/mac/volume-license-serializer). The license is stored in `/Library/Preferences/com.microsoft.office.licensingV2.plist` and is tied to the serial number of the boot drive, so it cannot be moved to another Mac.
+- **Office LTSC 2024 and 2021 for Mac under a volume license.** Activated by the Volume License (VL) Serializer: a `.pkg` package that you run on a Mac where Office is installed. Only a volume licensing administrator can download it: [Microsoft 365 admin center](https://admin.microsoft.com/) → Billing → Your products → Volume licensing → the Download and keys tab, search for "Office LTSC Standard for Mac 2024" or "2021". Details are in [Microsoft's documentation](https://learn.microsoft.com/en-us/microsoft-365-apps/mac/volume-license-serializer). The script checks license files in `/Library/Preferences/` and folders under `/Library/Microsoft/Office/Licenses/*/Perpetual/`.
 
-`office_uninstaller.sh` removes this license file too, so after reinstalling Office LTSC run the VL Serializer again. For a Microsoft 365 subscription it is enough to sign in again.
+If you moved licenses to a backup, run the VL Serializer again to activate Office LTSC. For a Microsoft 365 subscription it is enough to sign in again.
 
 ### Other solutions
 

@@ -18,3 +18,10 @@ jobs:
           done
       - name: ShellCheck (POSIX sh, warnings and errors)
         run: shellcheck -s sh -S warning *.sh
+
+  tests:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test isolated license and sign-in workflows
+        run: python3 tests/test_office.py
